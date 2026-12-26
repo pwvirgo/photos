@@ -49,10 +49,10 @@ export function openDb(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   // Foreign keys are enforced per connection, so switch them on explicitly
   // rather than rely on the driver default (the sqlite3 CLI defaults to off).
-  // notes/actions/prov reference fotos(img_id). Under the current approach
+  // actions/prov reference fotos(img_id). Under the current approach
   // (fotos.status='deleted') the fotos row stays put, so nothing is orphaned —
   // `PRAGMA foreign_key_check` is clean. Consequence: hard-deleting a fotos
-  // row that still has notes/actions/prov rows is refused, so a future purge of
+  // row that still has actions/prov rows is refused, so a future purge of
   // status='deleted' rows must deal with those rows first.
   db.exec("PRAGMA foreign_keys = ON;");
   logger.info(`Opened database: ${dbPath}`);
@@ -121,14 +121,14 @@ export interface QueryResult {
 }
 
 // Queries the fotos table only — does not touch the filesystem or mutate
-// catalog state. Missing-file detection is lazy, per image, when it's actually
-// requested for display (slideshow.ts /api/imageInfo), or in bulk via
-// curate/validate.ts --execute — never here. See docs/reconcile.md.
+// catalog state. Missing files are noticed per image, when one is requested for
+// display (slideshow.ts /api/imageInfo), or for the whole catalog by
+// curate/validate.ts — never here.
 //
 // Takes the db *path*, not a handle, and opens its own read-only connection for
 // the duration of the query: the whereClause/orderBy fragments come from
 // the params file, and this way there is no writable handle for a caller to pass in
-// by mistake. The caller keeps its own openDb() handle for notes/actions.
+// by mistake. The caller keeps its own openDb() handle for prov/actions.
 export function queryImages(dbPath: string, whereClause: string,
    maxFiles: number, orderBy = ""): QueryResult {
 
@@ -203,28 +203,45 @@ export function getImageInfo(db: DatabaseSync, fotoId: number): ImageInfo | null
   };
 }
 
-export function insertAction(db: DatabaseSync, imgId: number, action: string, path?: string): void {
-  const stmt = db.prepare(
-    "INSERT INTO actions (action, img_id, status) VALUES (?, ?, 'pending')"
-  );
-  stmt.run(action, imgId);
-  const actionUpper = action.toUpperCase();
-  const pathInfo = path ? `path=${path}` : '';
-  logger.info(`Action ${actionUpper}, img_id=${imgId}, ${pathInfo}`);
+// Delete marks. A photo is "marked for delete" when it has an `actions` row
+// with action='delete', status='pending'. Slideshow's D key sets and clears
+// the mark; curate/executeDeletions.ts carries it out.
+export function isMarkedDelete(db: DatabaseSync, imgId: number): boolean {
+  const row = db.prepare(
+    "SELECT 1 FROM actions WHERE img_id = ? AND action = 'delete' AND status = 'pending'"
+  ).get(imgId);
+  return row !== undefined;
 }
 
-export function insertNote(
-  db: DatabaseSync,
-  imgId: number,
-  category: string,
-  rank: number | null,
-  comment: string | null,
-): void {
-  const stmt = db.prepare(
-    "INSERT INTO notes (category, rank, comment, img_id) VALUES (?, ?, ?, ?)"
-  );
-  stmt.run(category, rank, comment, imgId);
-  logger.info(`Note saved, img_id=${imgId}, category=${category},rank=${rank ?? ""}`);
+// Marking a photo that is already marked does nothing. Throws Error with a
+// user-readable message if the photo is not live: curate may have deleted it
+// while slideshow was still showing its old list, and a second delete action
+// for one photo would break the 1-to-1 rule validate.ts checks.
+export function markDelete(db: DatabaseSync, imgId: number): void {
+  const foto = db.prepare("SELECT status FROM fotos WHERE img_id = ?")
+    .get(imgId) as { status: string } | undefined;
+  if (foto === undefined) {
+    throw new Error(`No photo with img_id ${imgId}`);
+  }
+  if (foto.status !== "ok") {
+    throw new Error(`img_id ${imgId} is already deleted`);
+  }
+  if (isMarkedDelete(db, imgId)) return;
+  db.prepare(
+    `INSERT INTO actions (action, status, status_dt, img_id)
+     VALUES ('delete', 'pending', datetime('now'), ?)`
+  ).run(imgId);
+  logger.info(`Marked for delete, img_id=${imgId}`);
+}
+
+// Removes only the pending row. Finished deletes are history and stay.
+export function unmarkDelete(db: DatabaseSync, imgId: number): void {
+  const result = db.prepare(
+    "DELETE FROM actions WHERE img_id = ? AND action = 'delete' AND status = 'pending'"
+  ).run(imgId);
+  if (Number(result.changes) > 0) {
+    logger.info(`Delete mark removed, img_id=${imgId}`);
+  }
 }
 
 export const PROV_TEXT_FIELDS = [
@@ -309,34 +326,5 @@ export function deleteProv(db: DatabaseSync, imgId: number): number {
     db.prepare("DELETE FROM prov WHERE img_id = ?").run(imgId).changes,
   );
   if (deleted > 0) logger.info(`Prov deleted, img_id=${imgId}`);
-  return deleted;
-}
-
-// True if a 'missing' note already exists for this image — used so a
-// still-missing file doesn't get a fresh note on every request. See
-// docs/reconcile.md.
-export function hasMissingNote(db: DatabaseSync, imgId: number): boolean {
-  const row = db.prepare(
-    "SELECT 1 FROM notes WHERE img_id = ? AND LOWER(TRIM(category)) = 'missing' LIMIT 1"
-  ).get(imgId);
-  return row !== undefined;
-}
-
-// Clears the 'missing' flag for an image whose file has come back, returning
-// how many notes were removed. A 'missing' note is a cached observation, not
-// testimony: it is re-derivable by re-scanning, so leaving a stale one in place
-// is worse than dropping it. The history lives in recon/recon.log, which
-// records every insert and delete. Used by curate/validate.ts --execute.
-//
-// Deletes the note whatever comment it carries — deliberate, so a scan never
-// has to decide whether a comment makes a stale flag worth keeping.
-export function deleteMissingNotes(db: DatabaseSync, imgId: number): number {
-  const stmt = db.prepare(
-    "DELETE FROM notes WHERE img_id = ? AND LOWER(TRIM(category)) = 'missing'"
-  );
-  const deleted = Number(stmt.run(imgId).changes);
-  if (deleted > 0) {
-    logger.info(`Missing note(s) cleared, img_id=${imgId}, count=${deleted}`);
-  }
   return deleted;
 }

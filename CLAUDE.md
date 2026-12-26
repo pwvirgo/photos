@@ -17,12 +17,12 @@ The reason for the module split. No module trespasses on another's scope.
 and `dbase/snips` scripts in bulk. (`dbase/db.ts` also holds the routines the
 other modules call; the table says who *initiates* each write.)
 
-| Module | `fotos` | `notes` | `prov` | `actions` | files on disk |
-|---|---|---|---|---|---|
-| `collect` | create/populate | — | — | — | reads |
-| `dbase` | schema | — | insert, update (`snips/` scripts, e.g. `prov_bulk.ts`) | — | — |
-| `slideshow` | read | insert | insert, update, delete (user, E form) | — | reads |
-| `curate` | `status`, `path`/`name` | insert/delete `missing` | — | insert, update | **moves/destroys** |
+| Module | `fotos` | `prov` | `actions` | files on disk |
+|---|---|---|---|---|
+| `collect` | create/populate | — | — | reads |
+| `dbase` | schema | insert, update (`snips/` scripts, e.g. `prov_bulk.ts`) | — | — |
+| `slideshow` | read | insert, update, delete (user, E form) | insert/delete *pending* deletes (user, D key) | reads |
+| `curate` | `status` | — | update (pending → `done`/`gone`) | **moves/destroys** |
 
 ## Running
 
@@ -33,7 +33,7 @@ module's own `README.md`.
 
 ## Fragile bits
 
-- **`img_id`** — `notes` and `actions` reference images only by `img_id`.
+- **`img_id`** — `prov` and `actions` reference images only by `img_id`.
   Rebuilding the catalog changes ids and silently mispoints every row. Not
   routine; see `dbase/history/1_migrate.sql` for the worked example.
 - **`curate` is the only destructive module.** Always dry-run first; when

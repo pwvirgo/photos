@@ -1,7 +1,7 @@
 // app.js — Slideshow viewer
 // Responsibilities: fetch image list, display images, handle slideshow
 // controls (pause, resume, next, prev, menu).
-// N opens a notes form to annotate images; data saved to the notes table.
+// D marks the photo for deletion, or removes the mark (a pending row in actions).
 // E opens the provenance form (create/edit/delete the prov row for the image).
 // Its Copy/Paste buttons carry fields from one photo's form to the next.
 // G jumps to an image number; T sets display time for this run; P opens the
@@ -16,26 +16,8 @@
   var menuOverlay = document.getElementById('menu-overlay');
   var imageCounter = document.getElementById('image-counter');
   var actionIndicator = document.getElementById('action-indicator');
+  var deleteBadge = document.getElementById('delete-badge');
   var infoPanel = document.getElementById('info-panel');
-
-  // Notes form elements
-  var notesOverlay = document.getElementById('notes-overlay');
-  var notesPanelEl = notesOverlay.querySelector('.panel');
-  var notesDragHandle = notesOverlay.querySelector('h2');
-  var notesImgSize = document.getElementById('notes-img-size');
-  var notesFilename = document.getElementById('notes-filename');
-  var notesImgId = document.getElementById('notes-img-id');
-  var notesCamera = document.getElementById('notes-camera');
-  var notesPath = document.getElementById('notes-path');
-  var notesDateTaken = document.getElementById('notes-date-taken');
-  var notesDateCreated = document.getElementById('notes-date-created');
-  var notesKb = document.getElementById('notes-kb');
-  var notesCategory = document.getElementById('notes-category');
-  var notesRank = document.getElementById('notes-rank');
-  var notesComment = document.getElementById('notes-comment');
-  var notesMsg = document.getElementById('notes-msg');
-  var notesCancelBtn = document.getElementById('notes-cancel-btn');
-  var notesSubmitBtn = document.getElementById('notes-submit-btn');
 
   // Provenance form elements
   var provOverlay = document.getElementById('prov-overlay');
@@ -74,7 +56,7 @@
   var displayTimeMs = parseInt(urlParams.get('displayTimeMs')) || 5000;
   var isPaused = false;
   var isMenuOpen = false;
-  var currentForm = null; // 'notes', 'prov' or null
+  var currentForm = null; // 'prov' or null
   var provExists = false; // does the open prov form have a saved row?
   var hasImageError = false;
   var isErrorState = false; // true on startup error; Escape → Params page
@@ -89,6 +71,8 @@
   var currentCamera = '';
   var currentDuration = '';
   var currentProv = null; // the image's prov row, or null if it has none
+  var currentMarkedDelete = false; // is the image marked for deletion?
+  var isMarkBusy = false; // a mark/unmark request is waiting for its reply
   // Info panel: 'none', 'left' or 'bottom'. The body gets class info-left or
   // info-bottom (or neither); styles.css does the layout from that.
   var infoMode = 'none';
@@ -125,13 +109,13 @@
     currentCamera = '';
     currentDuration = '';
     currentProv = null;
+    setMarkedDelete(false);
     updateInfoPanel();
   }
 
   // Fetch the foto_id, name, path, dtCreated, and missing-on-disk status for
   // the current image index. Returns the parsed response (or null on
-  // failure) so callers can check `missing` before loading the image itself
-  // — see docs/reconcile.md.
+  // failure) so callers can check `missing` before loading the image itself.
   async function fetchImageInfo(index) {
     if (index < 0 || index >= images.length) return null;
     try {
@@ -151,6 +135,7 @@
       currentCamera = data.camera || '';
       currentDuration = data.duration || '';
       currentProv = data.prov || null;
+      setMarkedDelete(data.markedDelete === true);
       updateInfoPanel();
       return data;
     } catch {
@@ -225,79 +210,49 @@
     updateInfoPanel();
   }
 
-  // Notes form
-  function openNotesForm() {
-    pause();
-    closeMenu();
-    currentForm = 'notes';
-    notesFilename.textContent = currentFilename || 'Unknown';
-    notesImgId.textContent = currentFotoId !== null ? currentFotoId : 'Unknown';
-    notesCamera.textContent = currentCamera || 'Unknown';
-    notesPath.textContent = currentPath || 'Unknown';
-    notesDateTaken.textContent = currentDtTaken || 'Unknown';
-    notesDateCreated.textContent = currentDtCreated || 'Unknown';
-    notesKb.textContent = currentBytes !== null ? String(Math.round(currentBytes / 1024)) : '';
-    notesImgSize.textContent = currentImgSize || '';
-    notesCategory.value = '';
-    notesRank.value = '';
-    notesComment.value = '';
-    notesMsg.textContent = '';
-    notesMsg.className = 'action-status';
-    notesOverlay.classList.add('visible');
-    setTimeout(function () {
-      notesCategory.focus();
-    }, 0);
+  function setMarkedDelete(marked) {
+    currentMarkedDelete = marked;
+    deleteBadge.classList.toggle('visible', marked);
   }
 
-  function closeNotesForm() {
-    currentForm = null;
-    notesOverlay.classList.remove('visible');
-    // Leave notesPanelEl's transform/panelOffsetX/Y as-is so the panel reopens
-    // wherever the user last dragged it to, for the rest of the session.
-  }
-
-  async function submitNote() {
+  // D key: mark the photo for deletion, or remove the mark. Only the db
+  // changes; the file stays put until curate/executeDeletions.ts runs.
+  async function toggleDeleteMark() {
     if (currentFotoId === null) {
-      notesMsg.textContent = 'No image selected';
-      notesMsg.className = 'action-status error';
+      showActionToast('No image selected');
       return;
     }
-    if (notesCategory.value.trim() === '') {
-      notesMsg.textContent = 'Category is required';
-      notesMsg.className = 'action-status error';
-      notesCategory.focus();
-      return;
-    }
+    if (isMarkBusy) return;
+    isMarkBusy = true;
+    var fotoId = currentFotoId;
+    var method = currentMarkedDelete ? 'DELETE' : 'PUT';
     try {
-      var rankVal = notesRank.value !== '' ? parseInt(notesRank.value) : null;
-      var response = await fetch('/api/notes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fotoId: currentFotoId,
-          category: notesCategory.value.trim(),
-          rank: rankVal,
-          comment: notesComment.value.trim(),
-        }),
-      });
-      if (response.ok) {
-        notesMsg.textContent = 'Note saved';
-        notesMsg.className = 'action-status success';
-        showActionToast('Note saved');
-        setTimeout(closeNotesForm, 800);
-      } else {
-        var errData = await response.json();
-        notesMsg.textContent = errData.error || 'Failed to save';
-        notesMsg.className = 'action-status error';
+      var response = await fetch('/api/deleteMark/' + fotoId, { method: method });
+      var data = await response.json();
+      if (!response.ok) {
+        showActionToast(data.error || 'Could not change the delete mark');
+        return;
       }
+      // The slideshow may have moved on while waiting: name the photo the
+      // reply is about, and leave the badge of the one now showing alone.
+      if (currentFotoId === fotoId) setMarkedDelete(data.markedDelete);
+      showActionToast((data.markedDelete ? 'Marked for delete' : 'Delete mark removed') +
+        ' · img_id ' + fotoId);
     } catch (error) {
-      console.error('Failed to save note:', error);
-      var prefix = error instanceof TypeError
-        ? "Can't reach the server — is it still running? "
-        : 'Error saving note: ';
-      notesMsg.textContent = prefix + error;
-      notesMsg.className = 'action-status error';
+      console.error('Failed to change delete mark:', error);
+      showActionToast(error instanceof TypeError
+        ? "Not saved: can't reach the server"
+        : 'Not saved: ' + error);
+    } finally {
+      isMarkBusy = false;
     }
+  }
+
+  // Plain D only: Cmd/Ctrl+D is the browser's bookmark key, and holding D
+  // down must not flip the mark back and forth.
+  function isDeleteMarkKey(e) {
+    return (e.key === 'd' || e.key === 'D') &&
+      !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat;
   }
 
   // Provenance form: create/edit/delete the prov row for the current image.
@@ -466,17 +421,8 @@
     });
   })();
 
-  // Notes form button handlers
-  notesCancelBtn.addEventListener('click', function () {
-    closeNotesForm();
-  });
-
-  notesSubmitBtn.addEventListener('click', function () {
-    submitNote();
-  });
-
-  // Form panel drag (translate from centered position). Each panel keeps its
-  // own offset, so it reopens wherever it was last dragged to.
+  // Form panel drag (translate from centered position). The panel keeps its
+  // offset, so it reopens wherever it was last dragged to.
   function makeDraggable(panel, handle) {
     var isDragging = false;
     var startX, startY;
@@ -504,13 +450,12 @@
     });
   }
 
-  makeDraggable(notesPanelEl, notesDragHandle);
   makeDraggable(provOverlay.querySelector('.panel'), provOverlay.querySelector('h2'));
 
   // Display an image by index. In DB mode, checks missing-on-disk status
   // (via fetchImageInfo) before loading the file — a known-missing image is
   // shown as a brief message and skipped, rather than attempted and left to
-  // fail as a broken <img> load. See docs/reconcile.md.
+  // fail as a broken <img> load.
   async function showImage(index) {
     if (images.length === 0) return;
     if (index < 0 || index >= images.length) {
@@ -526,7 +471,7 @@
     // Videos (.avi, .mp4, ...) and raw/editor formats live in `fotos` too.
     // Handle them like missing files — show the identifying details and move
     // on — rather than letting the <img> load fail into the error state,
-    // which pauses the slideshow and swallows the I/N keys.
+    // which pauses the slideshow.
     if (info && info.displayable === false) {
       showUndisplayable(info);
       return;
@@ -560,7 +505,7 @@
 
   // Show what we know about a file the browser can't render, for displayTimeMs,
   // then advance. Mirrors showMissingImage: currentIndex is already this image,
-  // so scheduleNext() moves on normally and I/N still work (no error state).
+  // so scheduleNext() moves on normally (no error state).
   function showUndisplayable(info) {
     currentImage.style.display = 'none';
     loadingEl.style.display = 'block';
@@ -715,28 +660,6 @@
 
   // Keyboard handler
   document.addEventListener('keydown', function (e) {
-    // Notes form is open
-    if (currentForm === 'notes') {
-      var activeId = document.activeElement ? document.activeElement.id : '';
-      var notesInputIds = ['notes-category', 'notes-rank'];
-      if (notesInputIds.indexOf(activeId) !== -1) {
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          closeNotesForm();
-        } else if (e.key === 'Enter') {
-          e.preventDefault();
-          submitNote();
-        }
-        return;
-      }
-      // In the note textarea: Enter inserts newline (browser default); only Escape is intercepted
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeNotesForm();
-      }
-      return;
-    }
-
     // Prov form is open: Esc cancels; Enter saves except in a textarea;
     // Cmd/Ctrl+Enter saves from anywhere; Option/Alt+C copies, +V pastes.
     if (currentForm === 'prov') {
@@ -793,13 +716,13 @@
         loadingEl.style.display = 'none';
         prevImage();
       } else if (e.key === 'i' || e.key === 'I') {
-        // Info/Notes stay available on the error box: the metadata is already
-        // fetched, and a file that won't load is exactly one worth annotating.
+        // Info, E and D stay available on the error box: the metadata is
+        // already fetched, and a file that won't load is one worth handling.
         e.preventDefault();
         cycleInfoMode();
-      } else if (e.key === 'n' || e.key === 'N') {
+      } else if (isDeleteMarkKey(e)) {
         e.preventDefault();
-        openNotesForm();
+        toggleDeleteMark();
       } else if (e.key === 'e' || e.key === 'E') {
         e.preventDefault();
         openProvForm();
@@ -821,10 +744,13 @@
           e.preventDefault();
           closeMenu();
           break;
-        case 'n':
-        case 'N':
-          e.preventDefault();
-          openNotesForm();
+        case 'd':
+        case 'D':
+          if (isDeleteMarkKey(e)) {
+            e.preventDefault();
+            closeMenu();
+            toggleDeleteMark();
+          }
           break;
         case 'e':
         case 'E':
@@ -879,10 +805,12 @@
         e.preventDefault();
         cycleInfoMode();
         break;
-      case 'n':
-      case 'N':
-        e.preventDefault();
-        openNotesForm();
+      case 'd':
+      case 'D':
+        if (isDeleteMarkKey(e)) {
+          e.preventDefault();
+          toggleDeleteMark();
+        }
         break;
       case 'e':
       case 'E':

@@ -17,18 +17,8 @@ CREATE TABLE fotos (
     md5         TEXT
 );
 
-CREATE TABLE notes (
-    note_id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    category    TEXT NOT NULL CHECK(TRIM(category) <> ''),
-    rank        INTEGER CHECK(rank IN (1,2,3,4,5)),
-    comment     TEXT,
-    img_id      INTEGER,
-    note_dt     TEXT DEFAULT (datetime('now')),
-    FOREIGN KEY (img_id) REFERENCES fotos(img_id)
-);
-
--- Facts about an image (replaces notes). One row per image. Text columns are
--- NULL when blank; "at least one non-id column" is enforced in slideshow code.
+-- Facts about an image. One row per image. Text columns are
+-- NULL when blank; "at least one non-id column" is enforced in db.ts, saveProv().
 CREATE TABLE prov (
     img_id      INTEGER PRIMARY KEY REFERENCES fotos(img_id),
     title       TEXT,   -- short label, up to 64 chars
@@ -56,14 +46,11 @@ CREATE TABLE actions (
     FOREIGN KEY (img_id) REFERENCES fotos(img_id)
 );
 
-CREATE INDEX idx_notes_img_id   ON notes(img_id);
 CREATE INDEX idx_actions_img_id ON actions(img_id);
 
-CREATE VIEW vnote AS
-SELECT n.category, n.comment, f.path, f.name, f.status,
-    n.note_dt, f.bytes / 1048576.0 AS megabytes, f.img_id 
-FROM notes n
-LEFT JOIN fotos f ON f.img_id = n.img_id;
+-- At most one pending delete per photo (slideshow's D key).
+CREATE UNIQUE INDEX idx_one_pending_delete ON actions(img_id)
+    WHERE action = 'delete' AND status = 'pending';
 
 CREATE VIEW vaction AS
 SELECT a.action, a.status as a_status, 
@@ -72,14 +59,3 @@ SELECT a.action, a.status as a_status,
     f.img_id 
 FROM actions a
 LEFT JOIN fotos f ON f.img_id = a.img_id;
-
-SELECT n.category, substr(n.comment,1,10) AS comment,
-       a.action,
-       a.status  AS action_status,
-       f.status  AS foto_status,
-       substr(f.path,32, 20) as spath, f.name, f.img_id
-FROM notes AS n
-LEFT JOIN actions AS a ON a.img_id = n.img_id
-LEFT JOIN fotos   AS f ON f.img_id = n.img_id
-WHERE n.category = 'missing'
-ORDER BY spath, name;

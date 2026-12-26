@@ -1,8 +1,8 @@
 # collect/
 
 Builds and populates the photo catalog — the only module that creates or
-updates `fotos` rows outright (as opposed to `curate`'s narrow `status`/
-`path`/`name` exception). zsh + Python + plain SQL; shares nothing with the
+updates `fotos` rows outright (as opposed to `curate`'s narrow `status`
+exception). zsh + Python + plain SQL; shares nothing with the
 Deno/TS `lib/`/`dbase/` code the other modules use — see the root
 `README.md`'s note on that.
 

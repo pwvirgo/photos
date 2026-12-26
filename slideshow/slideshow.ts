@@ -1,6 +1,6 @@
 import { logger, LogLevel } from "../lib/logger.ts";
 import { loadParams, paramsPathFromArgs, noParamsFileMessage, ParamsError, Params, dbFile, SHARED_PARAMS_FILE } from "../lib/params.ts";
-import { openDb, queryImages, insertAction, insertNote, hasMissingNote, fileExists, getImageInfo, getProv, saveProv, deleteProv, DbImage } from "../dbase/db.ts";
+import { openDb, queryImages, fileExists, getImageInfo, getProv, saveProv, deleteProv, isMarkedDelete, markDelete, unmarkDelete, DbImage } from "../dbase/db.ts";
 import { DatabaseSync } from "node:sqlite";
 
 const PORT = 8000;
@@ -76,7 +76,7 @@ interface DbLoadResult {
 function loadDbImages(params: Params): DbLoadResult {
   try {
     // queryImages opens its own read-only connection from the path; this
-    // handle stays writable for the notes/actions inserts that follow.
+    // handle stays writable for the prov/actions writes that follow.
     const db = openDb(dbFile(params));
     const result = queryImages(dbFile(params), params.whereClause, params.maxFiles, params.orderBy);
     return {
@@ -248,13 +248,10 @@ async function main(): Promise<void> {
 
     // Route: GET /api/imageInfo/<index> - Return metadata for current image (DB mode)
     //
-    // Also the lazy missing-file detection point: this is fetched for every
-    // image before the frontend loads it, so it's checked here rather than
-    // in /images/* below. On a marker-free first miss, records one 'missing'
-    // note (see docs/reconcile.md) and reports `missing: true` so the
-    // frontend can skip loading the file rather than triggering a broken-
-    // image error. Never touches `fotos` or `actions` — reconciling a
-    // 'missing' note into a real deletion is a separate, owner-driven step.
+    // Also where missing files are noticed: this is fetched for every image
+    // before the frontend loads it. A missing file is logged and reported as
+    // `missing: true`, so the frontend can say so and skip it instead of
+    // showing a broken image. Nothing is written to the db.
     if (pathname.startsWith("/api/imageInfo/")) {
       const index = parseInt(pathname.replace("/api/imageInfo/", ""));
       if (isNaN(index) || index < 0 || index >= dbImages.length) {
@@ -264,9 +261,6 @@ async function main(): Promise<void> {
       const missing = !fileExists(img.fullPath);
       if (missing) {
         logger.warn(`Missing file for img_id=${img.id}: ${img.fullPath}`);
-        if (db && !hasMissingNote(db, img.id)) {
-          insertNote(db, img.id, "missing", 5, `File not found: ${img.fullPath}`);
-        }
       }
       // Videos and raw/editor formats are in `fotos` too; flag them here (the
       // same place missing files are flagged) so the WARN lands in
@@ -288,52 +282,37 @@ async function main(): Promise<void> {
         md5: info?.md5 || null,
         duration: info?.duration || null,
         prov: db ? getProv(db, img.id) : null,
+        markedDelete: db ? isMarkedDelete(db, img.id) : false,
         missing,
         displayable,
       });
     }
 
-    // Route: POST /api/actions - Record an action on an image
-    if (pathname === "/api/actions" && request.method === "POST") {
+    // Route: /api/deleteMark/<img_id> - PUT marks the photo for deletion (a
+    // pending delete in `actions`), DELETE removes the mark. The file itself
+    // is untouched until curate/executeDeletions.ts runs.
+    if (pathname.startsWith("/api/deleteMark/")) {
       if (!db) {
         return jsonResponse({ error: "Database not available" }, 500);
       }
-      try {
-        const body = await request.json();
-        const { fotoId, act } = body;
-        if (typeof fotoId !== "number" || typeof act !== "string") {
-          return jsonResponse({ error: "fotoId (number) and act (string) required" }, 400);
-        }
-        // Look up the path from fotoId for logging
-        const img = dbImages.find((i) => i.id === fotoId);
-        const path = img?.fullPath;
-        insertAction(db, fotoId, act, path);
-        return jsonResponse({ ok: true });
-      } catch {
-        return jsonResponse({ error: "Invalid request body" }, 400);
-      }
-    }
-
-    // Route: POST /api/notes - Record a note on an image
-    if (pathname === "/api/notes" && request.method === "POST") {
-      if (!db) {
-        return jsonResponse({ error: "Database not available" }, 500);
+      const fotoId = parseInt(pathname.replace("/api/deleteMark/", ""));
+      if (isNaN(fotoId)) {
+        return jsonResponse({ error: "Invalid img_id" }, 400);
       }
       try {
-        const body = await request.json();
-        const { fotoId, category, rank, comment } = body;
-        if (typeof fotoId !== "number") {
-          return jsonResponse({ error: "fotoId (number) required" }, 400);
+        if (request.method === "PUT") {
+          markDelete(db, fotoId);
+          return jsonResponse({ ok: true, markedDelete: true });
         }
-        if (typeof category !== "string" || category.trim() === "") {
-          return jsonResponse({ error: "Category is required" }, 400);
+        if (request.method === "DELETE") {
+          unmarkDelete(db, fotoId);
+          return jsonResponse({ ok: true, markedDelete: false });
         }
-        insertNote(db, fotoId, category.trim(), typeof rank === "number" ? rank : null, comment || null);
-        return jsonResponse({ ok: true });
+        return jsonResponse({ error: "Method not allowed" }, 405);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        logger.error(`Failed to save note: ${message}`);
-        return jsonResponse({ error: "Failed to save note: " + message }, 500);
+        logger.error(`Delete mark ${request.method} failed, img_id=${fotoId}: ${message}`);
+        return jsonResponse({ error: message }, 400);
       }
     }
 

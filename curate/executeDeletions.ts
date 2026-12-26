@@ -1,7 +1,7 @@
 // curate/executeDeletions.ts
 //
-// Executes pending 'delete' actions. First removes duplicate pending delete
-// actions (keeps the lowest action_id per image). Then for each image: move
+// Executes pending 'delete' actions (made by slideshow's D key; the db allows
+// one per image). For each image: move
 // the file into <trashDir>/<stem>_<img_id><ext>, and in ONE transaction set
 // fotos.status='deleted' and the action to 'done'. If the file is already
 // gone: fotos.status='deleted', action 'gone' with 'file gone' in info.
@@ -27,7 +27,7 @@
 // Prints a counts summary only; --verbose adds a line per image. Anything
 // needing attention (failure, conflict, skip) is always printed. Everything
 // printed is also appended to curate.log (relative to the current directory,
-// so run from curate/), same log the notesToActions.sql run writes to.
+// so run from curate/), same log validate.ts writes to.
 //   deno run --allow-read --allow-write executeDeletions.ts [--execute] [--limit N] [--verbose]
 
 import { loadParams, ParamsError, dbFile } from "../lib/params.ts";
@@ -92,9 +92,8 @@ async function main(): Promise<void> {
   // curate/validate.ts uses. This replaces a per-image check of each row's
   // own folder: that could not tell a disconnected volume from a folder the
   // owner deliberately deleted, so it skipped the latter and left its action
-  // pending forever, which in turn blocked notesToActions.sql from ever
-  // staging anything new. Asking whether any catalog folder exists
-  // distinguishes the two.
+  // pending forever. Asking whether any catalog folder exists distinguishes
+  // the two.
   const library = checkLibrary(db);
   if (!library.reachable) {
     say(`ABORT — none of the ${library.folders} image folder(s) in fotos.path exist, e.g. ${library.example}`);
@@ -103,33 +102,19 @@ async function main(): Promise<void> {
     Deno.exit(1);
   }
 
-  const duplicateWhere =
-    `action = 'delete' AND status = 'pending' AND action_id NOT IN (
-       SELECT MIN(action_id) FROM actions
-       WHERE action = 'delete' AND status = 'pending' GROUP BY img_id)`;
-  const dupCount = (db.prepare(`SELECT COUNT(*) AS n FROM actions WHERE ${duplicateWhere}`).get() as { n: number }).n;
-  if (dupCount > 0) {
-    if (execute) {
-      db.prepare(`DELETE FROM actions WHERE ${duplicateWhere}`).run();
-      logger.info(`executeDeletions: removed ${dupCount} duplicate pending delete action(s)`);
-    }
-    say(`${execute ? "Removed" : "Would remove"} ${dupCount} duplicate pending delete action(s).\n`);
-  }
-
   const all = db.prepare(
-    `SELECT MIN(a.action_id) AS action_id, a.img_id, f.path, f.name
+    `SELECT a.action_id, a.img_id, f.path, f.name
      FROM actions a
      JOIN fotos f ON f.img_id = a.img_id
      WHERE a.action = 'delete' AND a.status = 'pending'
-     GROUP BY a.img_id
-     ORDER BY action_id`
+     ORDER BY a.action_id`
   ).all() as unknown as PendingRow[];
   const rows = all.slice(0, limit);
-  if (rows.length === 0 && dupCount === 0) {
+  if (rows.length === 0) {
     say("Nothing to do — no pending delete actions. Nothing was changed.");
     return;
   }
-  if (execute && rows.length > 0) Deno.mkdirSync(trashDir, { recursive: true });
+  if (execute) Deno.mkdirSync(trashDir, { recursive: true });
 
   const setFotoDeleted = db.prepare("UPDATE fotos SET status = 'deleted' WHERE img_id = ?");
   const setDone = db.prepare("UPDATE actions SET status = 'done', status_dt = datetime('now') WHERE action_id = ?");

@@ -8,54 +8,30 @@
 //   2. every fotos.status='deleted' row has no file at its path/name
 //   3. every fotos.status!='deleted' row has a file at its path/name
 //
-// Checks every row every time, and never mutates anything unless --execute is
-// given. After the checks it reports on the 'missing' notes, which should
-// follow what is on disk, in both directions (status='ok' rows only):
-//
-//   file gone, no 'missing' note   -> a note would be inserted (category='missing', rank=5)
-//   file gone, already flagged     -> nothing
-//   file back, has 'missing' note  -> the note(s) would be DELETED
-//   file there, not flagged        -> nothing
-//
-// --execute applies those note changes. It only touches `notes`; it never
-// writes `fotos`, `actions`, or any image file, and it never changes the
-// PASS/FAIL result or the exit code: a flagged file is still a missing file,
-// so Check 3 keeps reporting it (marked "flagged"). A 'missing' note is a flag
-// for a person, not an instruction. Turning one into a deletion stays a manual
-// step (mark it 'delete', then notesToActions.sql -> executeDeletions.ts), so a
-// bad scan can annotate but can never stage a deletion.
-//
-// The db is opened for writing only with --execute. --limit N caps how many
-// note changes --execute applies (the checks are never capped); it is an error
-// without --execute. --verbose adds a line per note change.
-//
-// The server (slideshow.ts /api/imageInfo) also writes a 'missing' note, lazily,
-// for each image whose file is gone when its slide is about to load; this is
-// the bulk, whole-catalog version, and it also retracts.
+// Checks every row every time and changes nothing: the db is opened read-only.
+// A live row whose file is missing (check 3) needs a person to decide whether
+// the file was deleted, moved or renamed. See README.md.
 //
 // The db file comes from params_shared.json at the project root
 // (dbDir/dbName), found whatever the current directory is; there is no
 // --params file.
 //
-// Prints row counts for fotos/notes/actions first, as context only. Everything
+// Prints row counts for fotos/actions first, as context only. Everything
 // printed is also appended to curate.log (relative to the current directory,
-// so run from curate/), the same log notesToActions.sql and executeDeletions.ts
-// write to. Exit code 0 if all three checks pass, 1 otherwise (also 1 on bad
-// arguments, or if the image library looks unavailable).
+// so run from curate/), the same log executeDeletions.ts writes to. Exit code
+// 0 if all three checks pass, 1 otherwise (also 1 if given any argument, or if
+// the image library looks unavailable).
 // ==========================================
 // Run from curate/ (paths resolve from the current directory):
-//   deno run --allow-read --allow-write validate.ts [--execute [--limit N]] [--verbose]
+//   deno run --allow-read --allow-write validate.ts
+// (--allow-write is for curate.log)
 // ==========================================
 
 import { loadParams, ParamsError, dbFile } from "../lib/params.ts";
 import {
-  openDb,
   openDbReadOnly,
   fileExists,
   checkLibrary,
-  hasMissingNote,
-  insertNote,
-  deleteMissingNotes,
 } from "../dbase/db.ts";
 import { logger } from "../lib/logger.ts";
 
@@ -77,10 +53,6 @@ interface FotoRow {
   name: string;
 }
 
-interface LiveRow extends FotoRow {
-  status: string;
-}
-
 const LOG_PATH = logger.logFile();
 const encoder = new TextEncoder();
 let logFile: Deno.FsFile | null = null;
@@ -96,49 +68,22 @@ function say(msg = ""): void {
   }
 }
 
-function argValue(flag: string): string | undefined {
-  const i = Deno.args.indexOf(flag);
-  return i >= 0 ? Deno.args[i + 1] : undefined;
-}
-
-const KNOWN_FLAGS = ["--execute", "--limit", "--verbose"];
-
 async function main(): Promise<void> {
-  // --limit takes a value, so the argument after it is not a flag.
-  const unknown = Deno.args.filter((arg, i) =>
-    Deno.args[i - 1] !== "--limit" && !KNOWN_FLAGS.includes(arg)
-  );
-  if (unknown.length > 0) {
-    say(`ABORT — unknown argument(s): ${unknown.join(" ")}`);
-    say(`Usage: validate.ts [--execute [--limit N]] [--verbose]`);
+  if (Deno.args.length > 0) {
+    say(`ABORT — validate.ts takes no arguments (got: ${Deno.args.join(" ")})`);
     Deno.exit(1);
   }
-  const execute = Deno.args.includes("--execute");
-  const verbose = Deno.args.includes("--verbose");
-  const limitArg = argValue("--limit");
-  if (!execute && limitArg !== undefined) {
-    say("ABORT — --limit only applies with --execute.");
-    Deno.exit(1);
-  }
-  const limit = limitArg !== undefined ? Number(limitArg) : Infinity;
-  if (!(limit > 0)) {
-    say("ABORT — --limit must be a positive number.");
-    Deno.exit(1);
-  }
-  // Routine per-note progress: shown only with --verbose.
-  const detail = verbose ? say : (_msg: string) => {};
 
   const params = await loadParams();
   logger.setLogLevel(params.logLevel);
   const dbPath = dbFile(params);
 
   say("");
-  say(`=== validate.ts${execute ? " — EXECUTING" : ""} ===`);
+  say(`=== validate.ts ===`);
   say(`run_at ${new Date().toLocaleString()}`);
   say(`db ${dbPath}\n`);
 
-  // Only --execute needs to write.
-  const db = execute ? openDb(dbPath) : openDbReadOnly(dbPath);
+  const db = openDbReadOnly(dbPath);
 
   // Library guard: without this, every live row's file would look missing
   // at once, and Check 3 would report a wall of false violations.
@@ -152,29 +97,18 @@ async function main(): Promise<void> {
   }
 
   let overallPass = true;
-  // Note changes --execute would make, collected during Check 3's pass.
-  const toFlag: LiveRow[] = [];
-  const toClear: LiveRow[] = [];
-  let stillMissing = 0;
-  let syncUnchanged = 0;
 
   try {
     // Row counts: context for the checks below, not a check themselves.
-    // A notes row repeating an earlier one's img_id and category is a
-    // duplicate and is counted once.
     const counts = db.prepare(
       `SELECT
          (SELECT COUNT(*) FROM fotos) AS fotos,
          (SELECT COUNT(*) FROM fotos WHERE status = 'deleted') AS fotos_deleted,
-         (SELECT COUNT(*) FROM (SELECT DISTINCT img_id, LOWER(TRIM(category)) FROM notes)) AS notes,
-         (SELECT COUNT(DISTINCT img_id) FROM notes WHERE LOWER(TRIM(category)) = 'delete') AS notes_delete,
-         (SELECT COUNT(DISTINCT img_id) FROM notes WHERE LOWER(TRIM(category)) = 'missing') AS notes_missing,
          (SELECT COUNT(*) FROM actions) AS actions,
          (SELECT COUNT(*) FROM actions WHERE action = 'delete' AND status = 'pending') AS actions_pending`
     ).get() as Record<string, number>;
-    say(`row counts (excluding duplicate rows in notes):`);
+    say(`row counts:`);
     say(`fotos:   ${counts.fotos},  ${counts.fotos_deleted} are status='deleted'`);
-    say(`notes:   ${counts.notes},  category='delete': ${counts.notes_delete},  category='missing': ${counts.notes_missing}`);
     say(`actions: ${counts.actions},  action='delete' and status='pending': ${counts.actions_pending}\n`);
 
     // Check 1: done/gone delete actions and fotos.status='deleted' pair up 1 to 1.
@@ -213,7 +147,7 @@ async function main(): Promise<void> {
       say(`FAIL       img_id=${row.img_id} — fotos.status='deleted' but no done/gone delete action`);
     }
     for (const row of duplicates) {
-      say(`FAIL       img_id=${row.img_id} — deleted once but has ${row.n} completed (done/gone) delete actions (action_id ${row.action_ids}); expected exactly 1. Probably notesToActions.sql re-staged an already-deleted image.`);
+      say(`FAIL       img_id=${row.img_id} — deleted once but has ${row.n} completed (done/gone) delete actions (action_id ${row.action_ids}); expected exactly 1.`);
     }
     const violations1 = mismatches.length + unbacked.length + duplicates.length;
     const pass1 = violations1 === 0;
@@ -242,62 +176,20 @@ async function main(): Promise<void> {
     // Check 3: live rows have a file on disk.
     say(`\n--- Check 3: fotos.status!='deleted' rows have a file on disk ---`);
     const liveRows = db.prepare(
-      "SELECT img_id, path, name, status FROM fotos WHERE status != 'deleted' ORDER BY img_id"
-    ).all() as unknown as LiveRow[];
+      "SELECT img_id, path, name FROM fotos WHERE status != 'deleted' ORDER BY img_id"
+    ).all() as unknown as FotoRow[];
     let live3Violations = 0;
     for (const row of liveRows) {
       const fullPath = `${row.path}/${row.name}`;
-      const onDisk = fileExists(fullPath);
-      const flagged = hasMissingNote(db, row.img_id);
-      if (!onDisk) {
+      if (!fileExists(fullPath)) {
         live3Violations++;
-        say(`FAIL       img_id=${row.img_id} — status is live but file missing${flagged ? " (flagged)" : ""}: ${fullPath}`);
+        say(`FAIL       img_id=${row.img_id} — status is live but file missing: ${fullPath}`);
       }
-      // The sync looks only at status='ok' rows.
-      if (row.status !== "ok") continue;
-      if (!onDisk && !flagged) toFlag.push(row);
-      else if (!onDisk && flagged) stillMissing++;
-      else if (onDisk && flagged) toClear.push(row);
-      else syncUnchanged++;
     }
     const pass3 = live3Violations === 0;
     overallPass &&= pass3;
     say(`${liveRows.length} live row(s) checked; ${live3Violations} violation(s).`);
     say(pass3 ? "Check 3: PASS" : "Check 3: FAIL");
-
-    say(`\n--- Missing notes follow what is on disk (status='ok' rows) ---`);
-    // --limit caps the writes; the plan above is always complete.
-    let applied = 0;
-    let deferred = 0;
-    const todo: [string, LiveRow][] = [
-      ...toFlag.map((r): [string, LiveRow] => ["flag", r]),
-      ...toClear.map((r): [string, LiveRow] => ["clear", r]),
-    ];
-    for (const [kind, row] of todo) {
-      const fullPath = `${row.path}/${row.name}`;
-      const tag = `img_id=${row.img_id}`;
-      if (execute && applied >= limit) {
-        deferred++;
-        continue;
-      }
-      if (kind === "flag") {
-        detail(`${execute ? "FLAG      " : "WOULD FLAG"} ${tag} — ${fullPath}`);
-        if (execute) insertNote(db, row.img_id, "missing", 5, `File not found: ${fullPath} (scan)`);
-      } else {
-        detail(`${execute ? "CLEAR     " : "WOULD CLEAR"} ${tag} — file is back: ${fullPath}`);
-        if (execute) deleteMissingNotes(db, row.img_id);
-      }
-      applied++;
-    }
-    const label = execute ? "" : "would be ";
-    const flaggedN = execute ? Math.min(toFlag.length, applied) : toFlag.length;
-    const clearedN = execute ? applied - flaggedN : toClear.length;
-    say(`  flagged missing  ${flaggedN}\t(note ${label}added)`);
-    say(`  cleared          ${clearedN}\t(file is back, note ${label}deleted)`);
-    say(`  still missing    ${stillMissing}\t(already flagged, left alone)`);
-    say(`  unchanged        ${syncUnchanged}\t(file present, not flagged)`);
-    if (deferred > 0) say(`  not applied      ${deferred}\t(over --limit ${limit}; re-run to continue)`);
-    if (!execute) say(`\nNothing was changed. Re-run with --execute (optionally --limit N) to apply the note changes.`);
   } finally {
     db.close();
   }

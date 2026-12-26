@@ -1,14 +1,13 @@
 # slideshow/
 
 Fullscreen viewer for the photo catalog. Deno backend, vanilla JS frontend.
-Displays images, cycles through them automatically, and lets you annotate
-them with notes (category/rank/comment) and provenance (place, when,
-subjects, source, shooter, ranks, comment). It **inserts** into `notes`, and
-**inserts, updates, and deletes** rows in `prov` — it never writes `fotos` or
-`actions`, only reads them.
+Displays images, cycles through them automatically, lets you record
+provenance (title, place, when, subjects, source, shooter, ranks, comment),
+and lets you mark photos for deletion. It **inserts, updates, and deletes**
+rows in `prov`, and **inserts and deletes** pending deletes in `actions`. It
+never writes `fotos` and never touches an image file.
 
-See the root `README.md`'s "The actors" table for the full write-rule
-picture.
+See the write-scope table in the root `CLAUDE.md` for the full picture.
 
 ## Running
 
@@ -34,14 +33,17 @@ Press `Esc` in the viewer for the full list.
   nothing covers it. Layout lives in `styles.css` under `body.info-left` /
   `body.info-bottom`.
 
-The annotation keys:
+The keys that write to the db:
 
-- `N` — Notes form (insert-only; category required).
+- `D` — mark the photo for deletion, or remove the mark. A red badge shows on
+  marked photos. The file stays where it is until you run `curate` (see
+  `curate/README.md`). On a "Photo missing" slide, use it only if you deleted
+  the file, not if you moved it.
 - `E` — Provenance form for the image on screen: create, edit, or delete its
   `prov` row. It overlays the photo, pre-fills from the saved row, and closes
   on Save (or Enter in a one-line field); `Esc` or Cancel closes without
   saving. Delete asks for confirmation. Saving with every field blank deletes
-  the row. Drag the heading to move the form (as with Notes).
+  the row. Drag the heading to move the form.
   **Copy** stores the form as it stands (unsaved edits included); **Paste**
   fills a later photo's form from it. Both skip Photo rank and Comment. The
   copy lasts as long as the browser tab; nothing is saved until Save.
@@ -52,8 +54,9 @@ The annotation keys:
 
 - **`slideshow.ts`** — the HTTP server (`Deno.serve()`, port 8000). Imports
   shared code from `../lib/` (`params.ts`, `logger.ts`) and database access
-  from `../dbase/db.ts`. Besides the image and notes routes it serves
-  `/api/prov/<img_id>` (GET the row, PUT to save, DELETE to remove).
+  from `../dbase/db.ts`. Besides the image routes it serves
+  `/api/prov/<img_id>` (GET the row, PUT to save, DELETE to remove) and
+  `/api/deleteMark/<img_id>` (PUT to mark, DELETE to remove the mark).
 - **`static/`** — frontend: `slides.html`/`app.js` (the viewer), `params.html`/
   `params.js` (the params page), `styles.css`.
 - **`params_slideshow.json`** — this module's params file (query,

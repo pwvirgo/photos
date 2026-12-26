@@ -10,9 +10,9 @@ There are separate folders, called modules, with separate responsibilities, and 
 
 2) **collect** gathers images, exif data, and populates the db.
 
-3) **slideshow** displays images, meta data, and allows the user to add comments and request changes to the images.
+3) **slideshow** displays images, meta data, and allows the user to document them (`prov`) and mark them for deletion (`actions`).
 
-4) **curate** routines update the database and the image library.
+4) **curate** deletes the marked photos and checks that the database and the image files agree.
 
 5) **lib** contains TypeScript utilities currently used by slideshow and curate.
 

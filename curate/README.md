@@ -1,143 +1,97 @@
 # curate/
 
-Curating the photo library: making changes to the collection of image files
-and to the database that documents them.
+Deletes the photos marked for deletion, and checks that the db and the files on
+disk agree. `curate` is the only code in this project that moves or destroys
+image files.
 
-At this time the only change is deletion. In the future there will be more
-actions.
+## Marking photos
 
-`curate` is the only code in this project that touches a file destructively.
-It owns `actions`, and shares write access to `notes` (with `slideshow`) and
-`fotos` (the exception: it sets `status`/`path`/`name`, everything else
-belongs to `collect`). See the root `README.md`'s write-rule table.
+Either press `D` in slideshow (press it again to remove the mark), or add a row
+to `actions` by hand with `action='delete'` and `status='pending'`. `curate`
+treats both the same. Marking does nothing to the file.
 
-## The pipeline
-
-Nothing here happens automatically and nothing is a single step — a deletion
-passes through three tables (`notes`, `actions`, `fotos`) and several CLI
-programs.
-
-Run everything from **this directory**: the scripts write `curate.log`
-relative to the current directory. The commands below use:
-
-```bash
-DB=~/a/projects/photos_now/photos4.db
-DB=<dbDir>/<dbName>       
-```
-
-The `.ts` scripts take no `--params` file; they find the db through
-`../params_shared.json` themselves;
-`$DB` is only for the `sqlite3` commands, so keep the two pointing at the
-same file.
-
-`validate.ts` (for its note changes) and `executeDeletions.ts` default to a dry run — nothing
-changes until `--execute`. Both take `--verbose` (a line per image) and
-`--limit N`.
-
-### 1. Decide what to delete
-
-Every deletion starts as a row in `notes` with `category='delete'`. From
-there it moves through the tables:
-
-| Stage | What is written |
-|---|---|
-| decide (this step) | `notes.category='delete'` |
-| stage (step 3) | `actions`: `action='delete'`, `status='pending'` |
-| execute (step 4) | file moved to the trash folder, `actions.status='done'`, `fotos.status='deleted'` |
-
-To make a delete note, mark the image `delete` in the `slideshow` app, or
-insert the row from the terminal. The note's `comment` is carried into
-`actions.info` (several delete notes on one image are joined with ` | `).
-
-**Files deleted by hand** (outside this pipeline) take a variation. Such a
-file is flagged with a note of `category='missing'` — written by `slideshow`
-when it tries to show the image, or in bulk by `validate.ts --execute` (step 2).
-A `missing` note is a flag for a person, not an instruction: staging ignores
-it, and nothing turns it into an action automatically. To record the
-deletion, promote the note to `delete` yourself:
+To add a row by hand:
 
 ```sql
-UPDATE notes SET category = 'delete'
- WHERE category = 'missing' AND img_id = <img_id>;
+INSERT INTO actions (action, status, status_dt, img_id)
+SELECT 'delete', 'pending', datetime('now'), img_id
+  FROM fotos
+ WHERE img_id = <img_id> AND status = 'ok';
 ```
 
-It then goes through steps 3 and 4 like any other delete. Because there is
-no file to move, the action ends as `action='delete'`, `status='gone'`
-rather than `done`; `fotos.status` becomes `'deleted'` either way.
+Keep `status = 'ok'`: it skips photos that are already deleted, which would
+otherwise end up with two finished deletes and fail check 1 below. To mark
+several photos, change the `img_id` condition. If any of them is already marked,
+the db rejects the whole statement and none are added.
 
-### 2. Check the db and the images
+## Deleting the marked photos
 
-Before staging anything, confirm the db and the disk agree. `validate.ts` audits three invariants and
-changes nothing:
+### Step 1: cd to this folder
 
-1. done/gone delete actions and `fotos.status='deleted'` rows agree 1 to 1
-2. every `deleted` row has no file on disk
-3. every live row has a file on disk
+```bash
+cd ~/a/projects/photos/curate
+```
+
+### Step 2: Check that the db and the disk agree
 
 ```bash
 deno run --allow-read --allow-write validate.ts
 ```
 
-Exit code 0 if all three pass, 1 otherwise.
+### Step 3: Delete
 
-After the checks it reports on the `missing` notes: which `status='ok'` rows
-would get a note (`category='missing'`, file has vanished) and which notes
-would be removed (file is back). By default nothing is changed. `--execute`
-applies those note changes. It writes only `notes`, and never changes the
-PASS/FAIL result or exit code — Check 3 still reports a flagged file, marked
-`(flagged)`. `--limit N` caps how many note changes `--execute` applies (the
-checks are never capped; `--limit` is an error without `--execute`) and
-`--verbose` adds a line per change. Review what it flags and decide (step 1)
-whether any should become deletions.
+Dry run, then one photo, then the rest:
 
 ```bash
-deno run --allow-read --allow-write validate.ts
-deno run --allow-read --allow-write validate.ts --execute
-```
-
-### 3. Stage the actions
-
-`notesToActions.sql` turns `delete` notes into pending `actions`, one per
-image however many delete notes it has. An image that already has a pending
-delete action is skipped. `notes` is not modified.
-
-```bash
-sqlite3 -init /dev/null -batch $DB < notesToActions.sql
-```
-
-See what is queued:
-
-```bash
-sqlite3 -init /dev/null -batch $DB \
-  "SELECT action, status, COUNT(*) FROM actions GROUP BY action, status;"
-```
-
-### 4. Execute the deletions
-
-`executeDeletions.ts` moves each file to `trashDir` as
-`<stem>_<img_id><ext>`, and in one transaction sets `fotos.status='deleted'`
-and the action to `done`. If the file is already gone, the row is still
-marked `deleted` and the action becomes `gone`. `trashDir` comes from
-`../params_shared.json` (default `<dbDir>/trash`).
-
-Dry run, then one image, then the rest:
-
-```bash
-deno run --allow-read --allow-write executeDeletions.ts
+deno run --allow-read --allow-write executeDeletions.ts --verbose
 deno run --allow-read --allow-write executeDeletions.ts --execute --limit 1
 deno run --allow-read --allow-write executeDeletions.ts --execute
 ```
 
-Emptying the trash is a separate, manual step.
+Each file moves to the trash folder as `<stem>_<img_id><ext>`,
+`fotos.status` becomes `'deleted'`, and the action becomes `done`.
+`--verbose` prints a line per photo. The trash folder is `trashDir` in
+`../params_shared.json` (default `<dbDir>/trash`).
 
-### 5. Check again
+### Step 4: Check again
 
-Re-run `validate.ts` (step 2). All three checks should pass.
+Repeat step 2. Empty the trash by hand when you are sure.
+
+## Reviewing marked photos first
+
+To see only the marked photos, use this `whereClause` on slideshow's Params
+page, then restart slideshow:
+
+```sql
+img_id IN (SELECT img_id FROM actions WHERE action = 'delete' AND status = 'pending')
+```
+
+Or list them:
+
+```bash
+sqlite3 -init /dev/null -batch ~/a/projects/photos_now/photos4.db \
+  "SELECT img_id, path, name FROM vaction WHERE action = 'delete' AND a_status = 'pending';"
+```
+
+## What `validate.ts` checks
+
+It changes nothing. Exit code 0 if all three pass, 1 otherwise.
+
+1. finished delete actions (`done` or `gone`) and `fotos.status='deleted'` rows
+   agree 1 to 1
+2. every deleted row has no file on disk
+3. every live row has a file on disk
+
+If check 3 fails, the file was deleted, moved or renamed by hand:
+
+- **Deleted:** press `D` on its "Photo missing" slide, then do step 3. With no
+  file to move, the action ends as `gone` instead of `done`.
+- **Moved or renamed:** do **not** mark it. That would record a photo you still
+  have as deleted. Correct `fotos.path` / `fotos.name` instead.
 
 ## Undoing a deletion
 
-Possible by hand until you empty the trash (a `gone` deletion had no file to
-move, so there is nothing to restore):
+Possible until you empty the trash:
 
 ```bash
 mv "<trashDir>/<stem>_<img_id><ext>" "<fotos.path>/<name>"
@@ -150,20 +104,10 @@ UPDATE actions SET status = 'failed', status_dt = datetime('now'),
  WHERE img_id = <img_id> AND action = 'delete' AND status = 'done';
 ```
 
-## `img_id` is the fragile part
-
-`notes` and `actions` identify images by `img_id` and nothing else. If the
-catalog is ever rebuilt and ids change, every row in both tables silently
-points at the wrong image. A rebuild is not routine — see
-`dbase/history/1_migrate.sql` for the worked example from the last one.
-
 ## Files
 
 | File | Role |
 |------|------|
-| `validate.ts` | Audit (read-only unless `--execute`): done/gone deletes vs. `fotos.status` (1 to 1, both directions), deleted rows vs. files on disk, live rows vs. files on disk. `--execute` also keeps the `missing` notes in step with the disk (writes only `notes`). |
-| `notesToActions.sql` | Staging. `notes` → pending `actions`. |
-| `executeDeletions.ts` | Execution. Moves files, writes `actions` and `fotos.status`. |
-| `curate.log` | Append-only log in this directory, written by `validate.ts`, `notesToActions.sql` and `executeDeletions.ts`. |
-
-Imports come from `../lib/` (`params.ts`, `logger.ts`) and `../dbase/db.ts`.
+| `validate.ts` | Checks the db against the disk. Read-only. |
+| `executeDeletions.ts` | Moves marked files to the trash; updates `actions` and `fotos.status`. Dry run unless `--execute`. |
+| `curate.log` | Everything both scripts print, appended. |
